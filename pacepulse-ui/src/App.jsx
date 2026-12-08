@@ -4,6 +4,15 @@ const API_BASE = "http://localhost:8080/api";
 const PASSCODE_STORAGE_KEY = "pacepulse_instructor_passcodes";
 const DEFAULT_DEMO_PASSCODE = "1234";
 const VOTE_COOLDOWN_SECONDS = 15;
+const TAB_STATE_KEY = "pacepulse_tab_session_v1";
+
+const loadTabState = () => {
+  try {
+    return JSON.parse(sessionStorage.getItem(TAB_STATE_KEY) || "{}");
+  } catch {
+    return {};
+  }
+};
 
 const ADJECTIVES = ["Blue", "Swift", "Bright", "Calm", "Neon", "Clever", "Sunny", "Silver", "Bold", "Quiet", "Amber", "Cosmic"];
 const ANIMALS = ["Bird", "Falcon", "Otter", "Fox", "Owl", "Panda", "Dolphin", "Koala", "Lynx", "Hawk", "Wolf", "Finch"];
@@ -16,13 +25,16 @@ const STOP_WORDS = new Set([
   "through", "after", "over", "between", "out", "against", "during",
   "without", "before", "under", "around", "among", "how", "what",
   "when", "where", "why", "who", "which", "this", "that", "these",
-  "those", "i", "me", "my", "we", "our", "you", "your", "he", "she",
-  "it", "its", "they", "them", "their", "if", "or", "and", "but",
-  "so", "not", "no", "yes", "just", "very", "too", "also", "more",
-  "one", "again", "please", "explain", "tell", "show", "see", "get",
-  "make", "know", "think", "wondering", "question", "ask", "sir",
-  "maam", "ma", "am", "prof", "teacher", "possible", "example",
+  "those", "i", "me", "my", "we", "our", "us", "you", "your", "he",
+  "she", "it", "its", "they", "them", "their", "if", "or", "and",
+  "but", "so", "not", "no", "yes", "just", "very", "too", "also",
+  "more", "one", "again", "please", "explain", "tell", "show", "see",
+  "get", "make", "know", "think", "need", "wondering", "question",
+  "questions", "ask", "sir", "maam", "ma", "am", "prof", "teacher",
+  "possible", "example", "up", "go",
   "po", "ba", "ang", "ng", "sa", "mga", "na", "lang", "naman",
+  "si", "ni", "ug", "og", "ka", "ko", "mo", "pa",
+  "unsa", "unsay", "ano", "bakit", "paano", "giunsa",
 ]);
 
 const generateAnonName = () => {
@@ -66,7 +78,7 @@ const extractKeywords = (text = "") => {
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
+    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
   return [...new Set(words)];
 };
 
@@ -124,8 +136,10 @@ const buildQuestionClusters = (openQuestions) => {
 };
 
 export default function App() {
-  const [role, setRole] = useState("instructor"); // "instructor" | "student"
-  const [activeTab, setActiveTab] = useState("pulse");
+  const savedTab = loadTabState();
+
+  const [role, setRole] = useState(savedTab.role || "instructor"); // "instructor" | "student"
+  const [activeTab, setActiveTab] = useState(savedTab.activeTab || "pulse");
   const [apiOnline, setApiOnline] = useState(false);
   const [toast, setToast] = useState({ msg: "", isError: false });
 
@@ -137,7 +151,7 @@ export default function App() {
   const [signals, setSignals] = useState([]);
 
   // Instructor Passcode Auth State
-  const [loggedInInstructorId, setLoggedInInstructorId] = useState(null);
+  const [loggedInInstructorId, setLoggedInInstructorId] = useState(savedTab.loggedInInstructorId ?? null);
   const [authMode, setAuthMode] = useState("signin"); // "signin" | "register"
   const [loginNameInput, setLoginNameInput] = useState("");
   const [loginPasscodeInput, setLoginPasscodeInput] = useState("");
@@ -152,7 +166,7 @@ export default function App() {
   const [profilePasscode, setProfilePasscode] = useState("");
 
   // Instructor Active Session, Alert Ack & Session Form
-  const [activeSessionId, setActiveSessionId] = useState("");
+  const [activeSessionId, setActiveSessionId] = useState(savedTab.activeSessionId || "");
   const [acknowledgedAlertCount, setAcknowledgedAlertCount] = useState(null);
   const [sessionPIN, setSessionPIN] = useState("");
   const [courseTitle, setCourseTitle] = useState("");
@@ -166,12 +180,28 @@ export default function App() {
   const [pendingNickname, setPendingNickname] = useState(() => generateAnonName());
   const [pinInput, setPinInput] = useState("");
   const [joinError, setJoinError] = useState("");
-  const [joinedSessionId, setJoinedSessionId] = useState(null);
-  const [joinedStudentId, setJoinedStudentId] = useState(null);
+  const [joinedSessionId, setJoinedSessionId] = useState(savedTab.joinedSessionId ?? null);
+  const [joinedStudentId, setJoinedStudentId] = useState(savedTab.joinedStudentId ?? null);
   const [questionText, setQuestionText] = useState("");
   const [voteCooldown, setVoteCooldown] = useState(0);
   const [lastVoteLabel, setLastVoteLabel] = useState("");
-  const [upvotedIds, setUpvotedIds] = useState([]);
+  const [upvotedIds, setUpvotedIds] = useState(Array.isArray(savedTab.upvotedIds) ? savedTab.upvotedIds : []);
+
+  // Persist current tab's login & active view across browser refreshes
+  useEffect(() => {
+    sessionStorage.setItem(
+      TAB_STATE_KEY,
+      JSON.stringify({
+        role,
+        activeTab,
+        loggedInInstructorId,
+        activeSessionId,
+        joinedSessionId,
+        joinedStudentId,
+        upvotedIds,
+      })
+    );
+  }, [role, activeTab, loggedInInstructorId, activeSessionId, joinedSessionId, joinedStudentId, upvotedIds]);
 
   const showToast = (msg, isError = false) => {
     setToast({ msg, isError });
