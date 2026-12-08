@@ -5,6 +5,7 @@ const PASSCODE_STORAGE_KEY = "pacepulse_instructor_passcodes";
 const DEFAULT_DEMO_PASSCODE = "1234";
 const VOTE_COOLDOWN_SECONDS = 15;
 const TAB_STATE_KEY = "pacepulse_tab_session_v1";
+const ENDED_SESSIONS_KEY = "pacepulse_ended_sessions_v1";
 
 const loadTabState = () => {
   try {
@@ -12,6 +13,18 @@ const loadTabState = () => {
   } catch {
     return {};
   }
+};
+
+const loadEndedSessions = () => {
+  try {
+    return JSON.parse(localStorage.getItem(ENDED_SESSIONS_KEY) || "{}");
+  } catch {
+    return {};
+  }
+};
+
+const saveEndedSessions = (map) => {
+  localStorage.setItem(ENDED_SESSIONS_KEY, JSON.stringify(map));
 };
 
 const ADJECTIVES = ["Blue", "Swift", "Bright", "Calm", "Neon", "Clever", "Sunny", "Silver", "Bold", "Quiet", "Amber", "Cosmic"];
@@ -101,18 +114,18 @@ const areQuestionsSimilar = (textA, textB) => {
   return shared >= 2 || (minLen <= 2 && shared >= 1);
 };
 
-const buildQuestionClusters = (openQuestions) => {
+const buildQuestionClusters = (questionList) => {
   const visited = new Set();
   const clusters = [];
 
-  for (let i = 0; i < openQuestions.length; i++) {
-    const base = openQuestions[i];
+  for (let i = 0; i < questionList.length; i++) {
+    const base = questionList[i];
     if (visited.has(base.questionId)) continue;
     visited.add(base.questionId);
 
     const group = [base];
-    for (let j = i + 1; j < openQuestions.length; j++) {
-      const candidate = openQuestions[j];
+    for (let j = i + 1; j < questionList.length; j++) {
+      const candidate = questionList[j];
       if (visited.has(candidate.questionId)) continue;
       if (areQuestionsSimilar(base.questionText, candidate.questionText)) {
         visited.add(candidate.questionId);
@@ -173,6 +186,10 @@ export default function App() {
   const [alertThreshold, setAlertThreshold] = useState(3);
   const [editingSessionId, setEditingSessionId] = useState(null);
 
+  // End Session & Summary State
+  const [endedSessions, setEndedSessions] = useState(() => loadEndedSessions());
+  const [summarySessionId, setSummarySessionId] = useState(savedTab.summarySessionId ?? null);
+
   // Q&A Filter
   const [qaFilter, setQaFilter] = useState("all"); // "all" | "open" | "answered"
 
@@ -186,22 +203,6 @@ export default function App() {
   const [voteCooldown, setVoteCooldown] = useState(0);
   const [lastVoteLabel, setLastVoteLabel] = useState("");
   const [upvotedIds, setUpvotedIds] = useState(Array.isArray(savedTab.upvotedIds) ? savedTab.upvotedIds : []);
-
-  // Persist current tab's login & active view across browser refreshes
-  useEffect(() => {
-    sessionStorage.setItem(
-      TAB_STATE_KEY,
-      JSON.stringify({
-        role,
-        activeTab,
-        loggedInInstructorId,
-        activeSessionId,
-        joinedSessionId,
-        joinedStudentId,
-        upvotedIds,
-      })
-    );
-  }, [role, activeTab, loggedInInstructorId, activeSessionId, joinedSessionId, joinedStudentId, upvotedIds]);
 
   const showToast = (msg, isError = false) => {
     setToast({ msg, isError });
@@ -243,11 +244,35 @@ export default function App() {
     }
   };
 
+  // Persist current tab's login & active view across browser refreshes
+  useEffect(() => {
+    sessionStorage.setItem(
+      TAB_STATE_KEY,
+      JSON.stringify({
+        role,
+        activeTab,
+        loggedInInstructorId,
+        activeSessionId,
+        summarySessionId,
+        joinedSessionId,
+        joinedStudentId,
+        upvotedIds,
+      })
+    );
+  }, [role, activeTab, loggedInInstructorId, activeSessionId, summarySessionId, joinedSessionId, joinedStudentId, upvotedIds]);
+
   // Initial fetch + 3-second live auto-sync
   useEffect(() => {
     fetchAll();
     const timer = setInterval(fetchAll, 3000);
     return () => clearInterval(timer);
+  }, []);
+
+  // Cross-tab sync when an instructor ends or reopens a session
+  useEffect(() => {
+    const syncEnded = () => setEndedSessions(loadEndedSessions());
+    window.addEventListener("storage", syncEnded);
+    return () => window.removeEventListener("storage", syncEnded);
   }, []);
 
   // Student vote cooldown countdown (1s tick)
@@ -269,6 +294,14 @@ export default function App() {
     sessions.find((s) => s.sessionId === joinedSessionId) || null;
   const joinedStudent =
     students.find((st) => st.studentId === joinedStudentId) || null;
+
+  // Populate profile fields after a page refresh on the Profile tab
+  useEffect(() => {
+    if (currentInstructor && !profileName && !profileDept) {
+      setProfileName(currentInstructor.name);
+      setProfileDept(currentInstructor.department);
+    }
+  }, [currentInstructor, profileName, profileDept]);
 
   // Scoped Instructor Data (ONLY belongs to signed-in instructor)
   const mySessions = currentInstructor
@@ -295,6 +328,10 @@ export default function App() {
   const studentSessionQuestions = joinedSession
     ? questions.filter((q) => String(q.session?.sessionId) === String(joinedSession.sessionId))
     : [];
+
+  const isJoinedSessionEnded = Boolean(
+    joinedSession && endedSessions[String(joinedSession.sessionId)]
+  );
 
   // ================= UNIQUE-STUDENT ANTI-SPAM TELEMETRY =================
   // Keeps ONLY each student's most recent vote (highest signalId) so spamming can't inflate alerts
@@ -331,12 +368,34 @@ export default function App() {
   const recurringClusters = questionClusters.filter((c) => c.mentionCount >= 2);
 
   const similarOpenMatches =
-    joinedSession && questionText.trim().length >= 6
+    joinedSession && questionText.trim().length >= 4
       ? studentSessionQuestions
           .filter((q) => !q.isAnswered && areQuestionsSimilar(questionText, q.questionText))
           .sort((a, b) => (b.upvoteCount || 0) - (a.upvoteCount || 0))
           .slice(0, 2)
       : [];
+
+  // ================= END / REOPEN SESSION HANDLERS =================
+  const handleEndSession = (sessionToEnd) => {
+    if (!sessionToEnd) return;
+    const updated = {
+      ...loadEndedSessions(),
+      [String(sessionToEnd.sessionId)]: new Date().toLocaleString(),
+    };
+    saveEndedSessions(updated);
+    setEndedSessions(updated);
+    setSummarySessionId(sessionToEnd.sessionId);
+    setActiveTab("summary");
+    showToast(`Session ${sessionToEnd.sessionPIN} ended. Summary ready!`);
+  };
+
+  const handleReopenSession = (sessionId) => {
+    const updated = { ...loadEndedSessions() };
+    delete updated[String(sessionId)];
+    saveEndedSessions(updated);
+    setEndedSessions(updated);
+    showToast("Session reopened — students can join again.");
+  };
 
   // ================= INSTRUCTOR PASSCODE SIGN IN / REGISTER / PROFILE =================
   const enterAsInstructor = (inst) => {
@@ -440,8 +499,12 @@ export default function App() {
   const handleSignOutInstructor = () => {
     setLoggedInInstructorId(null);
     setActiveSessionId("");
+    setSummarySessionId(null);
     setEditingSessionId(null);
     setAcknowledgedAlertCount(null);
+    setProfileName("");
+    setProfileDept("");
+    setProfilePasscode("");
     setActiveTab("pulse");
   };
 
@@ -508,6 +571,11 @@ export default function App() {
 
     if (!matchedSession) {
       setJoinError(`No active class found for PIN "${pinInput.trim()}". Double-check with your instructor.`);
+      return;
+    }
+
+    if (loadEndedSessions()[String(matchedSession.sessionId)]) {
+      setJoinError(`Session "${matchedSession.sessionPIN}" has already been ended by the instructor.`);
       return;
     }
 
@@ -758,12 +826,13 @@ export default function App() {
       ]
     : [{ id: "pulse", label: "Instructor Sign In" }];
 
-  const studentNav = joinedSession
-    ? [
-        { id: "student", label: "Live Class Controls" },
-        { id: "student-qa", label: `Class Q&A Board (${studentSessionQuestions.length})` },
-      ]
-    : [{ id: "student", label: "Join a Session" }];
+  const studentNav =
+    joinedSession && !isJoinedSessionEnded
+      ? [
+          { id: "student", label: "Live Class Controls" },
+          { id: "student-qa", label: `Class Q&A Board (${studentSessionQuestions.length})` },
+        ]
+      : [{ id: "student", label: isJoinedSessionEnded ? "Session Ended" : "Join a Session" }];
 
   return (
     <div className="app-shell">
@@ -944,20 +1013,23 @@ export default function App() {
               {role === "instructor" && currentInstructor && activeTab === "qa" && "Anonymous Q&A Queue"}
               {role === "instructor" && currentInstructor && activeTab === "students" && "Connected Students"}
               {role === "instructor" && currentInstructor && activeTab === "profile" && "Instructor Profile"}
-              {role === "student" && activeTab === "student" && (joinedSession ? joinedSession.courseTitle : "Join Live Lecture")}
-              {role === "student" && activeTab === "student-qa" && "Class Q&A Board"}
+              {role === "instructor" && currentInstructor && activeTab === "summary" && "Lecture Session Summary"}
+              {role === "student" && isJoinedSessionEnded && "Session Ended"}
+              {role === "student" && !isJoinedSessionEnded && activeTab === "student" && (joinedSession ? joinedSession.courseTitle : "Join Live Lecture")}
+              {role === "student" && !isJoinedSessionEnded && activeTab === "student-qa" && "Class Q&A Board"}
             </h1>
             <p className="page-subtitle">
               {role === "instructor" && !currentInstructor && "Verify your instructor credentials to host today's class and monitor live pacing"}
               {role === "instructor" && currentInstructor && `Signed in as ${currentInstructor.name} • ${currentInstructor.department}`}
-              {role === "student" && joinedSession && `Connected to ${joinedSession.instructor?.name || "Instructor"}'s class • 100% Anonymous`}
+              {role === "student" && isJoinedSessionEnded && `${joinedSession.sessionPIN} • ${joinedSession.courseTitle}`}
+              {role === "student" && !isJoinedSessionEnded && joinedSession && `Connected to ${joinedSession.instructor?.name || "Instructor"}'s class • 100% Anonymous`}
               {role === "student" && !joinedSession && "Enter your instructor's Session PIN to participate anonymously"}
             </p>
           </div>
 
           {role === "instructor" && currentInstructor && mySessions.length > 0 && (
             <div className="session-pill">
-              <span className="pulse-dot" />
+              <span className={`pulse-dot ${currentSession && endedSessions[String(currentSession.sessionId)] ? "offline" : ""}`} />
               <select
                 value={currentSession?.sessionId || ""}
                 onChange={(e) => setActiveSessionId(e.target.value)}
@@ -974,7 +1046,7 @@ export default function App() {
               >
                 {mySessions.map((s) => (
                   <option key={s.sessionId} value={s.sessionId}>
-                    {s.sessionPIN} • {s.courseTitle}
+                    {s.sessionPIN} • {s.courseTitle} {endedSessions[String(s.sessionId)] ? "(Ended)" : ""}
                   </option>
                 ))}
               </select>
@@ -983,9 +1055,11 @@ export default function App() {
 
           {role === "student" && (
             <div className="session-pill">
-              <span className={`pulse-dot ${joinedSession ? "" : "offline"}`} />
+              <span className={`pulse-dot ${joinedSession && !isJoinedSessionEnded ? "" : "offline"}`} />
               <span>
-                {joinedSession
+                {isJoinedSessionEnded
+                  ? `${joinedSession.sessionPIN} • Ended`
+                  : joinedSession
                   ? `${joinedSession.sessionPIN} • ${joinedStudent?.anonNickname}`
                   : `Ready as ${pendingNickname}`}
               </span>
@@ -1153,17 +1227,19 @@ export default function App() {
                 >
                   <div>
                     <div style={{ fontSize: "0.72rem", textTransform: "uppercase", fontWeight: 800, color: "#ea580c", letterSpacing: "0.08em" }}>
-                      Active Class Today • {currentInstructor.name}
+                      {endedSessions[String(currentSession.sessionId)] ? "Ended Class Session" : "Active Class Today"} • {currentInstructor.name}
                     </div>
                     <div style={{ fontSize: "1.2rem", fontWeight: 800, color: "#1c1917", marginTop: "0.15rem" }}>
                       {currentSession.courseTitle}
                     </div>
                     <div style={{ fontSize: "0.8rem", color: "#78716c", marginTop: "0.15rem" }}>
-                      Share this PIN with students to join anonymously in <strong>Student</strong> mode:
+                      {endedSessions[String(currentSession.sessionId)]
+                        ? `Ended at ${endedSessions[String(currentSession.sessionId)]}. Open the summary or reopen this session.`
+                        : "Share this PIN with students to join anonymously in Student mode:"}
                     </div>
                   </div>
 
-                  <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.65rem", flexWrap: "wrap" }}>
                     <div
                       style={{
                         padding: "0.6rem 1.15rem",
@@ -1181,6 +1257,18 @@ export default function App() {
                     <button className="btn btn-edit" onClick={() => copyPinToClipboard(currentSession.sessionPIN)}>
                       Copy PIN
                     </button>
+                    {endedSessions[String(currentSession.sessionId)] ? (
+                      <button
+                        className="btn btn-primary"
+                        onClick={() => { setSummarySessionId(currentSession.sessionId); setActiveTab("summary"); }}
+                      >
+                        View Summary
+                      </button>
+                    ) : (
+                      <button className="btn btn-danger" onClick={() => handleEndSession(currentSession)}>
+                        End Session
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1390,34 +1478,56 @@ export default function App() {
                 <div className="table-wrap">
                   <table>
                     <thead>
-                      <tr><th>PIN</th><th>Course Title</th><th>Threshold</th><th style={{ textAlign: "right" }}>Actions</th></tr>
+                      <tr><th>PIN</th><th>Course Title</th><th>Status</th><th>Threshold</th><th style={{ textAlign: "right" }}>Actions</th></tr>
                     </thead>
                     <tbody>
-                      {mySessions.map((s) => (
-                        <tr key={s.sessionId}>
-                          <td><strong>{s.sessionPIN}</strong></td>
-                          <td>{s.courseTitle}</td>
-                          <td><span className="badge badge-amber">{s.alertThreshold} students</span></td>
-                          <td style={{ textAlign: "right" }}>
-                            <div style={{ display: "inline-flex", gap: "0.4rem" }}>
-                              <button
-                                className="btn btn-ghost"
-                                style={{ padding: "0.42rem 0.7rem", fontSize: "0.76rem" }}
-                                onClick={() => { setActiveSessionId(String(s.sessionId)); setActiveTab("pulse"); }}
-                              >
-                                Monitor
-                              </button>
-                              <button className="btn btn-edit" onClick={() => {
-                                setEditingSessionId(s.sessionId);
-                                setSessionPIN(s.sessionPIN);
-                                setCourseTitle(s.courseTitle);
-                                setAlertThreshold(s.alertThreshold);
-                              }}>Edit</button>
-                              <button className="btn btn-danger" onClick={() => handleDeleteSession(s.sessionId)}>Delete</button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                      {mySessions.map((s) => {
+                        const isEnded = Boolean(endedSessions[String(s.sessionId)]);
+                        return (
+                          <tr key={s.sessionId}>
+                            <td><strong>{s.sessionPIN}</strong></td>
+                            <td>{s.courseTitle}</td>
+                            <td>
+                              <span className={`badge ${isEnded ? "badge-amber" : "badge-green"}`}>
+                                {isEnded ? "Ended" : "Live"}
+                              </span>
+                            </td>
+                            <td><span className="badge">{s.alertThreshold} students</span></td>
+                            <td style={{ textAlign: "right" }}>
+                              <div style={{ display: "inline-flex", gap: "0.4rem" }}>
+                                {isEnded ? (
+                                  <button
+                                    className="btn btn-ghost"
+                                    style={{ padding: "0.42rem 0.7rem", fontSize: "0.76rem" }}
+                                    onClick={() => {
+                                      setActiveSessionId(String(s.sessionId));
+                                      setSummarySessionId(s.sessionId);
+                                      setActiveTab("summary");
+                                    }}
+                                  >
+                                    Summary
+                                  </button>
+                                ) : (
+                                  <button
+                                    className="btn btn-ghost"
+                                    style={{ padding: "0.42rem 0.7rem", fontSize: "0.76rem" }}
+                                    onClick={() => { setActiveSessionId(String(s.sessionId)); setActiveTab("pulse"); }}
+                                  >
+                                    Monitor
+                                  </button>
+                                )}
+                                <button className="btn btn-edit" onClick={() => {
+                                  setEditingSessionId(s.sessionId);
+                                  setSessionPIN(s.sessionPIN);
+                                  setCourseTitle(s.courseTitle);
+                                  setAlertThreshold(s.alertThreshold);
+                                }}>Edit</button>
+                                <button className="btn btn-danger" onClick={() => handleDeleteSession(s.sessionId)}>Delete</button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1666,8 +1776,166 @@ export default function App() {
           </div>
         )}
 
+        {/* ================= INSTRUCTOR SESSION SUMMARY ================= */}
+        {role === "instructor" && currentInstructor && activeTab === "summary" && (() => {
+          const summarySession =
+            mySessions.find((s) => String(s.sessionId) === String(summarySessionId)) || currentSession;
+          if (!summarySession) return null;
+
+          const sSignals = signals.filter((s) => String(s.session?.sessionId) === String(summarySession.sessionId));
+          const latestMap = new Map();
+          [...sSignals].sort((a, b) => (a.signalId || 0) - (b.signalId || 0)).forEach((sig) => {
+            const key = sig.student?.studentId ? `student-${sig.student.studentId}` : `anon-${sig.signalId}`;
+            latestMap.set(key, sig);
+          });
+          const uniqueVotes = Array.from(latestMap.values());
+          const sJustRight = uniqueVotes.filter((s) => s.pacingVote === "JUST_RIGHT").length;
+          const sTooFast = uniqueVotes.filter((s) => s.pacingVote === "TOO_FAST").length;
+          const sConfused = uniqueVotes.filter((s) => s.pacingVote === "CONFUSED").length;
+          const sTotal = uniqueVotes.length;
+          const sComfort = sTotal === 0 ? 0 : Math.round((sJustRight / sTotal) * 100);
+
+          const sQuestions = questions.filter((q) => String(q.session?.sessionId) === String(summarySession.sessionId));
+          const sAnswered = sQuestions.filter((q) => q.isAnswered);
+          const sUnanswered = sQuestions.filter((q) => !q.isAnswered);
+          const sTopClusters = buildQuestionClusters(sQuestions).filter((c) => c.mentionCount >= 2);
+          const endedAt = endedSessions[String(summarySession.sessionId)];
+
+          const verdict =
+            sTotal === 0
+              ? { label: "No Pace Votes Logged", color: "#57534e", bg: "#f5f5f4" }
+              : sComfort >= 70
+              ? { label: "Smooth Lecture Pace", color: "#047857", bg: "#ecfdf5" }
+              : sComfort >= 45
+              ? { label: "Moderate Pacing Friction", color: "#b45309", bg: "#fffbeb" }
+              : { label: "Needs Topic Review", color: "#be123c", bg: "#fff1f2" };
+
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem", maxWidth: "900px" }}>
+              <div className="card" style={{ background: "linear-gradient(135deg, #fff7ed 0%, #ffffff 70%)", borderColor: "#fdba74" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "1rem" }}>
+                  <div>
+                    <span className="badge" style={{ background: verdict.bg, color: verdict.color, fontWeight: 800 }}>
+                      {verdict.label}
+                    </span>
+                    <h2 style={{ fontSize: "1.45rem", fontWeight: 800, margin: "0.5rem 0 0.2rem" }}>
+                      {summarySession.courseTitle}
+                    </h2>
+                    <div style={{ fontSize: "0.84rem", color: "var(--text-muted)" }}>
+                      PIN: <strong>{summarySession.sessionPIN}</strong> • Instructor: <strong>{currentInstructor.name}</strong>
+                      {endedAt ? ` • Ended: ${endedAt}` : ""}
+                    </div>
+                  </div>
+                  <button type="button" className="btn btn-edit" onClick={() => window.print()}>
+                    Print / Save PDF
+                  </button>
+                </div>
+              </div>
+
+              <section className="kpi-grid">
+                <div className="card">
+                  <div className="kpi-label">Pace Comfort Score</div>
+                  <div className="kpi-value">{sComfort}%</div>
+                  <div className="kpi-trend">{sTotal} unique voters</div>
+                </div>
+                <div className="card">
+                  <div className="kpi-label">Just Right / Too Fast / Confused</div>
+                  <div className="kpi-value" style={{ fontSize: "1.35rem" }}>{sJustRight} / {sTooFast} / {sConfused}</div>
+                  <div className="kpi-trend">{sSignals.length} total signals logged</div>
+                </div>
+                <div className="card">
+                  <div className="kpi-label">Questions Answered</div>
+                  <div className="kpi-value">{sAnswered.length} / {sQuestions.length}</div>
+                  <div className="kpi-trend">{sUnanswered.length} remaining open</div>
+                </div>
+                <div className="card">
+                  <div className="kpi-label">Recurring Topics</div>
+                  <div className="kpi-value">{sTopClusters.length}</div>
+                  <div className="kpi-trend">Auto-grouped questions</div>
+                </div>
+              </section>
+
+              {sTopClusters.length > 0 && (
+                <div className="card">
+                  <h3 className="card-title" style={{ marginBottom: "0.75rem" }}>Most Mentioned Class Topics</h3>
+                  {sTopClusters.map((c, idx) => (
+                    <div key={c.lead.questionId} className="qa-item">
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: "0.95rem" }}>
+                          #{idx + 1} &ldquo;{c.lead.questionText}&rdquo;
+                        </div>
+                        <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
+                          Asked {c.mentionCount} times • ▲ {c.totalUpvotes} combined upvotes
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="card">
+                <h3 className="card-title" style={{ marginBottom: "0.75rem" }}>
+                  Unanswered Questions for Next Meeting ({sUnanswered.length})
+                </h3>
+                {sUnanswered.length === 0 ? (
+                  <p style={{ color: "var(--text-muted)", fontSize: "0.88rem", margin: 0 }}>
+                    All student questions from this session were answered.
+                  </p>
+                ) : (
+                  sUnanswered.map((q) => (
+                    <div key={q.questionId} className="qa-item">
+                      <span>{q.questionText}</span>
+                      <span className="badge">▲ {q.upvoteCount}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {toast.msg && <div className={`toast ${toast.isError ? "error" : ""}`} style={{ marginTop: 0 }}>{toast.msg}</div>}
+
+              <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    handleReopenSession(summarySession.sessionId);
+                    setActiveSessionId(String(summarySession.sessionId));
+                    setActiveTab("pulse");
+                  }}
+                >
+                  Reopen Session
+                </button>
+                <button type="button" className="btn btn-ghost" onClick={() => setActiveTab("sessions")}>
+                  Back to My Sessions
+                </button>
+                <button type="button" className="btn btn-danger" onClick={handleSignOutInstructor}>
+                  Sign Out to Login
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* ================= STUDENT: SESSION ENDED SCREEN ================= */}
+        {role === "student" && isJoinedSessionEnded && (
+          <div style={{ maxWidth: "480px", margin: "2rem auto" }}>
+            <div className="card" style={{ textAlign: "center", padding: "2rem" }}>
+              <span className="badge badge-amber" style={{ marginBottom: "0.75rem" }}>Session Ended</span>
+              <h2 style={{ fontSize: "1.35rem", fontWeight: 800, marginBottom: "0.4rem" }}>
+                {joinedSession.courseTitle} has ended
+              </h2>
+              <p style={{ color: "var(--text-muted)", fontSize: "0.88rem", marginBottom: "1.4rem" }}>
+                Thanks for sharing anonymous feedback! Your instructor is now reviewing the session summary.
+              </p>
+              <button className="btn btn-primary" style={{ width: "100%" }} onClick={handleLeaveSession}>
+                Join Another Session
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* ================= STUDENT TAB 1: PIN JOIN GATE OR LIVE CONTROLS ================= */}
-        {role === "student" && activeTab === "student" && !joinedSession && (
+        {role === "student" && !isJoinedSessionEnded && activeTab === "student" && !joinedSession && (
           <div style={{ maxWidth: "480px", margin: "1.5rem auto" }}>
             <form className="card" onSubmit={handleJoinByPin} style={{ textAlign: "center", padding: "2rem" }}>
               <div
@@ -1736,7 +2004,7 @@ export default function App() {
           </div>
         )}
 
-        {role === "student" && activeTab === "student" && joinedSession && joinedStudent && (
+        {role === "student" && !isJoinedSessionEnded && activeTab === "student" && joinedSession && joinedStudent && (
           <div style={{ maxWidth: "580px", margin: "0 auto" }}>
             <div className="card" style={{ marginBottom: "1.25rem", textAlign: "center" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1rem", paddingBottom: "0.85rem", borderBottom: "1px solid var(--border)" }}>
@@ -1887,7 +2155,7 @@ export default function App() {
         )}
 
         {/* ================= STUDENT TAB 2: CLASS Q&A BOARD ================= */}
-        {role === "student" && activeTab === "student-qa" && joinedSession && (
+        {role === "student" && !isJoinedSessionEnded && activeTab === "student-qa" && joinedSession && (
           <div style={{ maxWidth: "740px", margin: "0 auto" }}>
             <div className="card">
               <div className="card-header">
