@@ -545,15 +545,44 @@ export default function App() {
   };
 
   const handleDeleteSession = async (id) => {
-    try {
-      const res = await fetch(`${API_BASE}/sessions/${id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error();
-      showToast(`Session #${id} deleted.`);
-      fetchAll();
-    } catch {
-      showToast("Cannot delete: session already has questions or feedback signals.", true);
-    }
-  };
+  try {
+    const [sigRes, qRes] = await Promise.all([
+      fetch(`${API_BASE}/signals`),
+      fetch(`${API_BASE}/questions`),
+    ]);
+    const allSignals = sigRes.ok ? await sigRes.json() : signals;
+    const allQuestions = qRes.ok ? await qRes.json() : questions;
+
+    const linkedSignals = allSignals.filter(
+      (s) => Number(s.session?.sessionId) === Number(id)
+    );
+    const linkedQuestions = allQuestions.filter(
+      (q) => Number(q.session?.sessionId) === Number(id)
+    );
+
+    await Promise.all([
+      ...linkedSignals.map((s) =>
+        fetch(`${API_BASE}/signals/${s.signalId}`, { method: "DELETE" })
+      ),
+      ...linkedQuestions.map((q) =>
+        fetch(`${API_BASE}/questions/${q.questionId}`, { method: "DELETE" })
+      ),
+    ]);
+
+    const res = await fetch(`${API_BASE}/sessions/${id}`, { method: "DELETE" });
+    if (!res.ok) throw new Error();
+
+    const updatedEnded = { ...loadEndedSessions() };
+    delete updatedEnded[String(id)];
+    saveEndedSessions(updatedEnded);
+    setEndedSessions(updatedEnded);
+
+    showToast(`Session #${id} and its linked records deleted.`);
+    fetchAll();
+  } catch {
+    showToast("Failed to delete session. Make sure Spring Boot is online.", true);
+  }
+};
 
   // ================= STUDENT JOIN VIA PIN =================
   const handleJoinByPin = async (e) => {
@@ -639,15 +668,31 @@ export default function App() {
   };
 
   const handleDeleteStudent = async (id) => {
-    try {
-      const res = await fetch(`${API_BASE}/students/${id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error();
-      showToast(`Student #${id} removed from roster.`);
-      fetchAll();
-    } catch {
-      showToast("Cannot remove: student has already logged feedback signals.", true);
-    }
-  };
+  try {
+    const sigRes = await fetch(`${API_BASE}/signals`);
+    const allSignals = sigRes.ok ? await sigRes.json() : signals;
+    const linkedSignals = allSignals.filter(
+      (s) => Number(s.student?.studentId) === Number(id)
+    );
+
+    await Promise.all(
+      linkedSignals.map((s) =>
+        fetch(`${API_BASE}/signals/${s.signalId}`, { method: "DELETE" })
+      )
+    );
+
+    const res = await fetch(`${API_BASE}/students/${id}`, { method: "DELETE" });
+    if (!res.ok) throw new Error();
+    showToast(
+      linkedSignals.length > 0
+        ? `Student #${id} and ${linkedSignals.length} linked signal(s) removed.`
+        : `Student #${id} removed from roster.`
+    );
+    fetchAll();
+  } catch {
+    showToast("Failed to remove student. Make sure Spring Boot is online.", true);
+  }
+};
 
   // ================= QUESTIONS CRUD & CLUSTER RESOLUTION =================
   const handleAskQuestion = async (e) => {
